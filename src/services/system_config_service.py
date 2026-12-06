@@ -44,6 +44,7 @@ from src.config import (
     parse_env_bool,
     parse_env_int,
     resolve_news_window_days,
+    resolve_llm_channel_azure_auth_provider,
     resolve_llm_channel_base_url,
     resolve_llm_channel_models,
     resolve_llm_channel_api_keys,
@@ -87,7 +88,13 @@ from src.llm.backend_registry import (
 )
 from src.llm.generation_params import apply_litellm_generation_params
 from src.llm.local_cli_backend import resolve_local_cli_preset
-from src.llm.native_types import is_benign_header_value, is_waf_or_html_block
+from src.llm.native_types import (
+    NativeAPIError,
+    NativeTimeoutError,
+    has_header_case_insensitive,
+    is_benign_header_value,
+    is_waf_or_html_block,
+)
 from src.llm.response_content import strip_leading_think_wrapper
 from src.llm.transport import dispatch_completion, reset_transport_cache
 from src.notification_contracts import (
@@ -289,6 +296,7 @@ class SystemConfigService:
         "LLM_HERMES_API_KEYS",
         "LLM_HERMES_EXTRA_HEADERS",
         "LLM_USAGE_HMAC_SECRET",
+        "IBKR_FLEX_TOKEN",
     }
     _NOTIFICATION_TEST_CHANNELS: Tuple[str, ...] = (
         "wechat",
@@ -538,17 +546,49 @@ class SystemConfigService:
 
         return cls._build_display_config_map(runtime_map)
 
+    @classmethod
+    def _merge_runtime_and_saved_config_map(
+        cls,
+        saved_config_map: Dict[str, str],
+        runtime_config_map: Dict[str, str],
+    ) -> Dict[str, str]:
+        """Merge persisted `.env` values with process environment values to match runtime `Config` precedence.
+
+        At runtime:
+        - `STOCK_LIST` follows the shared watchlist/batch refresh contract:
+          non-empty persisted `.env` wins, falling back to `os.environ` only
+          when `.env` has no non-empty `STOCK_LIST`.
+        - Other keys in `Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS` prefer
+          `.env` unless `Config` captured an explicit bootstrap process-env
+          override.
+        - All remaining keys follow `os.environ > .env` on cold start
+          (`load_dotenv(override=False)`), and after an in-process WebUI save
+          (`setup_env(override=True)`), `os.environ` is synchronized with `.env`.
+        """
+        merged: Dict[str, str] = dict(saved_config_map)
+        for key, runtime_value in runtime_config_map.items():
+            if key == "STOCK_LIST":
+                if not (saved_config_map.get("STOCK_LIST") or "").strip():
+                    merged[key] = runtime_value
+            elif key in Config._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS:
+                if key not in saved_config_map or Config.has_captured_bootstrap_runtime_env_override(key):
+                    merged[key] = runtime_value
+            else:
+                merged[key] = runtime_value
+        return merged
+
     def get_config(self, include_schema: bool = True, mask_token: str = "******") -> Dict[str, Any]:
         """Return display config values with mask metadata for server-masked fields."""
         with self._manager.locked():
             config_version = self._manager.get_config_version()
             saved_config_map = self._build_display_config_map(self._manager.read_config_map())
+            bare_env_keys = self._manager.read_bare_keys()
             runtime_config_map = self._build_runtime_display_config_map(saved_config_map)
             updated_at = self._manager.get_updated_at()
-        config_map = {
-            **runtime_config_map,
-            **saved_config_map,
-        }
+        config_map = self._merge_runtime_and_saved_config_map(
+            saved_config_map,
+            runtime_config_map,
+        )
         registered_keys = set(get_registered_field_keys())
         all_keys = set(config_map.keys()) | registered_keys
         if include_schema:
@@ -566,12 +606,29 @@ class SystemConfigService:
 
         items: List[Dict[str, Any]] = []
         for key in all_keys:
-            raw_value_exists = key in saved_config_map
             raw_value = config_map.get(key, "")
+            is_saved_in_file = key in saved_config_map
+            is_runtime_override = key in runtime_config_map and (
+                (is_saved_in_file and raw_value != saved_config_map.get(key))
+                or (not is_saved_in_file and key in bare_env_keys)
+            )
+            raw_value_exists = is_saved_in_file and not is_runtime_override
             field_schema = schema_by_key[key]
-            display_value = self._resolve_display_value(raw_value, field_schema, raw_value_exists)
+            display_value = self._resolve_display_value(
+                raw_value,
+                field_schema,
+                raw_value_exists or is_runtime_override,
+            )
+            is_sensitive_field = (
+                bool(field_schema.get("is_sensitive", False))
+                or field_schema.get("ui_control") == "password"
+                or self._is_extra_headers_key(key)
+            )
             is_masked = False
-            if key in self._SERVER_MASKED_CONFIG_KEYS and display_value:
+            if (
+                key in self._SERVER_MASKED_CONFIG_KEYS
+                or (is_runtime_override and is_sensitive_field)
+            ) and display_value:
                 display_value = mask_token
                 is_masked = True
             item: Dict[str, Any] = {
@@ -1455,8 +1512,30 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
+        azure_provider = (
+            resolve_llm_channel_azure_auth_provider(resolved_protocol, base_url, models=existing_models)
+            if not selected_api_key else None
+        )
+        azure_token = ""
         try:
             started_at = time.perf_counter()
+            request_timeout = max(5.0, float(timeout_seconds))
+            request_options: Dict[str, Any] = {}
+            if azure_provider and not any(
+                has_header_case_insensitive(request_headers, name) for name in ("authorization", "api-key")
+            ):
+                from src.llm.azure_auth import apply_azure_default_credential
+
+                apply_azure_default_credential(
+                    request_headers, url=models_url, provider=azure_provider, timeout=request_timeout,
+                )
+                azure_token = request_headers["Authorization"].removeprefix("Bearer ")
+                redaction_values.update(self._build_redaction_values(azure_token))
+                request_timeout -= time.perf_counter() - started_at
+                if request_timeout <= 0:
+                    raise NativeTimeoutError("Azure model discovery timed out", provider=azure_provider)
+                # Keep requests from replacing the Entra header with netrc credentials.
+                request_options["auth"] = lambda request: request
             if is_reserved_hermes_name(channel_name):
                 session = requests.Session()
                 session.trust_env = False
@@ -1464,7 +1543,7 @@ class SystemConfigService:
                     response = session.get(
                         models_url,
                         headers=request_headers,
-                        timeout=max(5.0, float(timeout_seconds)),
+                        timeout=request_timeout,
                         allow_redirects=False,
                     )
                 finally:
@@ -1473,11 +1552,12 @@ class SystemConfigService:
                 response = requests.get(
                     models_url,
                     headers=request_headers,
-                    timeout=max(5.0, float(timeout_seconds)),
+                    timeout=request_timeout,
                     allow_redirects=False,
+                    **request_options,
                 )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
-        except requests.RequestException as exc:
+        except (requests.RequestException, NativeAPIError) as exc:
             logger.warning(
                 "LLM channel model discovery failed for %s: %s",
                 channel_name,
@@ -1573,10 +1653,14 @@ class SystemConfigService:
                 redaction_values=redaction_values,
             )
 
-        models = [
-            route_discovered_llm_model(model_id, base_url)
-            for model_id in self._extract_discovered_llm_models(payload)
-        ]
+        model_ids = self._extract_discovered_llm_models(payload)
+        if azure_provider:
+            models = [
+                f"{azure_provider}/{model_id}" for model_id in model_ids
+                if not azure_token or azure_token not in model_id
+            ]
+        else:
+            models = [route_discovered_llm_model(model_id, base_url) for model_id in model_ids]
         if not models:
             return self._build_llm_channel_result(
                 success=False,
@@ -1897,6 +1981,10 @@ class SystemConfigService:
             "_dsa_disable_env_expansion": True,
             "_dsa_no_redirects": True,
         }
+        if effective_protocol in {"azure", "azure_ai"}:
+            # The resolver rechecks the operator's configured origin; other ambient env
+            # credentials and expansion remain disabled for submitted channel probes.
+            call_kwargs["_dsa_allow_azure_default_credential"] = True
         if effective_protocol and not is_reserved_hermes_name(channel_name):
             call_kwargs["dsa_channel_protocol"] = effective_protocol
         if effective_api_surface:
@@ -2780,6 +2868,7 @@ class SystemConfigService:
                 raise ConfigConflictError(current_version=current_version)
 
         with self._manager.locked():
+            Config.capture_bootstrap_process_env()
             updated_keys, skipped_masked_keys, new_version = self._manager.apply_updates(
                 updates=updates,
                 sensitive_keys=sensitive_keys,
@@ -2795,7 +2884,7 @@ class SystemConfigService:
                         config = Config.get_instance()
                         config.refresh_stock_list()
                     else:
-                        Config.reset_instance()
+                        Config.reset_instance(preserve_bootstrap_process_env=True)
                         self._reload_runtime_singletons()
                         setup_env(override=True)
                         config = Config.get_instance()
@@ -2809,6 +2898,16 @@ class SystemConfigService:
             self._build_explainability_warnings(
                 submitted_keys=submitted_keys,
                 reload_now=reload_now,
+            )
+        )
+        warnings.extend(
+            self._build_bootstrap_env_override_warnings(
+                updates=updates,
+                skipped_masked_keys=skipped_masked_keys,
+                sensitive_keys=sensitive_keys,
+                mask_token=mask_token,
+                reload_now=reload_now,
+                reload_triggered=reload_triggered,
             )
         )
         update_map = dict(updates)
@@ -2973,6 +3072,70 @@ class SystemConfigService:
         return warnings
 
     @staticmethod
+    def _build_bootstrap_env_override_warnings(
+        *,
+        updates: Sequence[Tuple[str, str]],
+        skipped_masked_keys: Sequence[str],
+        sensitive_keys: Set[str],
+        mask_token: str,
+        reload_now: bool,
+        reload_triggered: bool = False,
+    ) -> List[str]:
+        """Warn when modifying keys originally injected via process/container environment."""
+        skipped = set(skipped_masked_keys)
+        effective_keys: List[str] = []
+        pending_keys: List[str] = []
+        seen: Set[str] = set()
+        for raw_key, new_value in updates:
+            key = raw_key.upper()
+            if key in seen or key in skipped:
+                continue
+            if key in sensitive_keys and new_value == mask_token:
+                continue
+            seen.add(key)
+            bootstrap_value = Config.get_bootstrap_process_env_value(key)
+            if bootstrap_value is None or bootstrap_value == new_value:
+                continue
+            current_env_value = os.environ.get(key)
+            applied_in_process = reload_triggered and (
+                current_env_value == new_value
+                or (
+                    key == "STOCK_LIST"
+                    and split_stock_list(current_env_value or "") == split_stock_list(new_value)
+                )
+            )
+            if applied_in_process:
+                effective_keys.append(key)
+            else:
+                pending_keys.append(key)
+
+        warnings: List[str] = []
+        if effective_keys:
+            keys_text = ", ".join(effective_keys)
+            warnings.append(
+                (
+                    f"{keys_text} 来源于进程/容器启动环境变量（如 Docker env_file 或 environment）。"
+                    "本次修改已在当前进程立即生效并写入 .env，但仅执行 docker restart 后容器仍会重新注入旧环境变量并覆盖 .env；"
+                    "如需持久化生效，请同步更新宿主机 .env / 容器环境变量并重建容器（docker compose up -d --force-recreate）。"
+                )
+            )
+        if pending_keys:
+            keys_text = ", ".join(pending_keys)
+            status_clause = (
+                "本次修改已写入 .env（未重载运行态）"
+                if not reload_now
+                else "本次修改已写入 .env，但当前进程运行态尚未同步更新"
+            )
+            warnings.append(
+                (
+                    f"{keys_text} 来源于进程/容器启动环境变量（如 Docker env_file 或 environment）。"
+                    f"{status_clause}，且重启容器后仍会被旧环境变量覆盖；"
+                    "如需持久化生效，请同步更新宿主机 .env / 容器环境变量并重建容器（docker compose up -d --force-recreate）。"
+                )
+            )
+        return warnings
+
+    @staticmethod
     def _build_runtime_model_cleanup_warnings(
         *,
         previous_map: Dict[str, str],
@@ -3097,6 +3260,9 @@ class SystemConfigService:
         saved_config_map = self._manager.read_config_map()
         display_config_map = self._build_display_config_map(saved_config_map)
         runtime_config_map = self._build_runtime_display_config_map(display_config_map)
+        # Validate against the post-reload effective config: setup_env(override=True)
+        # overwrites os.environ for every key explicitly assigned in .env, while keys
+        # absent from .env (or bare key-only lines) keep their runtime env value.
         effective_map = {
             **runtime_config_map,
             **display_config_map,
@@ -3113,7 +3279,13 @@ class SystemConfigService:
             if (
                 (is_sensitive or key in self._SERVER_MASKED_CONFIG_KEYS or self._is_extra_headers_key(key))
                 and value == mask_token
-                and (saved_config_map.get(key) or key in self._SERVER_MASKED_CONFIG_KEYS or self._is_extra_headers_key(key))
+                and (
+                    effective_map.get(key)
+                    or runtime_config_map.get(key)
+                    or saved_config_map.get(key)
+                    or key in self._SERVER_MASKED_CONFIG_KEYS
+                    or self._is_extra_headers_key(key)
+                )
             ):
                 continue
 
@@ -4122,6 +4294,10 @@ class SystemConfigService:
             "VISION_MODEL",
             "OPENAI_BASE_URL",
             "OLLAMA_API_BASE",
+            "AZURE_USE_DEFAULT_CREDENTIAL",
+            "AZURE_API_BASE",
+            "AZURE_OPENAI_ENDPOINT",
+            "AZURE_AI_API_BASE",
             "FEISHU_STREAM_ENABLED",
         }:
             return True
@@ -4284,15 +4460,16 @@ class SystemConfigService:
                     "GOOGLE_APPLICATION_CREDENTIALS",
                 ),
             )
-        if normalized == "azure":
-            return cls._has_any_config_value(
-                effective_map,
-                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN"),
+        if normalized in {"azure", "azure_ai"}:
+            from src.llm.native_resolve import allows_azure_default_credential
+
+            keys = (
+                ("AZURE_API_KEYS", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN")
+                if normalized == "azure"
+                else ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN")
             )
-        if normalized == "azure_ai":
-            return cls._has_any_config_value(
-                effective_map,
-                ("AZURE_AI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN"),
+            return cls._has_any_config_value(effective_map, keys) or allows_azure_default_credential(
+                normalized, env=effective_map
             )
         if normalized in {"cohere", "cohere_chat"}:
             return cls._has_any_config_value(
@@ -4409,7 +4586,9 @@ class SystemConfigService:
                 base_url,
             ):
                 continue
-            if not api_key and not channel_allows_empty_api_key(resolved_protocol, base_url):
+            if not api_key and not channel_allows_empty_api_key(
+                resolved_protocol, base_url, models=raw_models, env=effective_map
+            ):
                 continue
 
             for raw_model in raw_models:
@@ -4422,15 +4601,15 @@ class SystemConfigService:
     @classmethod
     def _infer_setup_legacy_primary_model(cls, effective_map: Dict[str, str]) -> str:
         if cls._has_any_config_value(effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")):
-            model = (effective_map.get("GEMINI_MODEL") or "gemini-3.6-flash").strip()
+            model = (effective_map.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
             return model if "/" in model else f"gemini/{model}"
         if cls._has_any_config_value(effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY")):
-            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-4-6").strip()
+            model = (effective_map.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5").strip()
             return model if "/" in model else f"anthropic/{model}"
         if cls._has_any_config_value(effective_map, ("DEEPSEEK_API_KEYS", "DEEPSEEK_API_KEY")):
             return "deepseek/deepseek-flash"
         if cls._has_any_config_value(effective_map, ("OPENAI_API_KEYS", "OPENAI_API_KEY", "AIHUBMIX_KEY")):
-            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.1-sol").strip()
+            model = (effective_map.get("OPENAI_MODEL") or "gpt-6.2-sol").strip()
             openai_base_url = (effective_map.get("OPENAI_BASE_URL") or "").strip() or (
                 "https://aihubmix.com/v1" if (effective_map.get("AIHUBMIX_KEY") or "").strip() else ""
             )
@@ -5423,8 +5602,8 @@ class SystemConfigService:
             config_details: Dict[str, Any] = {}
             if config_reason == "unsupported_provider_requires_gateway":
                 config_details["hint_code"] = "gateway_required"
-            elif config_reason == "vertex_auth_dependency_missing":
-                config_details["hint_code"] = "vertex_auth_dependency_missing"
+            elif config_reason in {"vertex_auth_dependency_missing", "azure_auth_dependency_missing"}:
+                config_details["hint_code"] = config_reason
             elif config_reason == "missing_vertex_project":
                 config_details["hint_code"] = "missing_vertex_project"
             elif config_reason in {
@@ -5441,8 +5620,11 @@ class SystemConfigService:
                 config_reason,
                 details=config_details,
             )
+        if native_code == "azure_default_credential_failed":
+            return _LLMDiagnostic("auth", False, str(exc), native_code)
         if isinstance(exc, TimeoutError) or "timeout" in exc_name or "timed out" in text:
-            return _LLMDiagnostic("timeout", True, "LLM request timed out", "timeout")
+            reason = native_code if native_code == "azure_default_credential_timeout" else "timeout"
+            return _LLMDiagnostic("timeout", True, "LLM request timed out", reason)
         if any(token in text for token in ("billing", "balance", "insufficient balance")):
             return _LLMDiagnostic(
                 "quota",
@@ -6771,7 +6953,9 @@ class SystemConfigService:
         # Validate parsed key segments so that inputs like "," or " , " are
         # treated as empty (they produce zero usable keys after split+strip).
         _parsed_api_keys = [seg.strip() for seg in api_key_value.split(",") if seg.strip()]
-        if not _parsed_api_keys and not channel_allows_empty_api_key(resolved_protocol, base_url_value):
+        if not _parsed_api_keys and not channel_allows_empty_api_key(
+            resolved_protocol, base_url_value, models=model_values or ()
+        ):
             issues.append(
                 {
                     "key": api_key_key,

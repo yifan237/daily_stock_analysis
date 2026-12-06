@@ -762,10 +762,34 @@ def resolve_llm_channel_protocol(
     return ""
 
 
-def channel_allows_empty_api_key(protocol: Optional[str], base_url: Optional[str]) -> bool:
-    """Return True when a channel can run without an API key (Ollama, localhost, or Vertex AI ADC)."""
+def resolve_llm_channel_azure_auth_provider(
+    protocol: Optional[str], base_url: Optional[str], *,
+    models: Sequence[str], env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Return the first model's provider if every channel model can use automatic Azure auth."""
+    if not models:
+        return None
+
+    from src.llm.native_resolve import allows_azure_default_credential
+
+    providers = [
+        get_explicit_llm_channel_model_provider(normalize_llm_channel_model(model, protocol, base_url))
+        for model in models
+    ]
+    if all(allows_azure_default_credential(provider, base_url or None, env=env) for provider in providers):
+        return providers[0]
+    return None
+
+
+def channel_allows_empty_api_key(
+    protocol: Optional[str], base_url: Optional[str], *,
+    models: Sequence[str] = (), env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True for local channels or native cloud channels with alternate authentication."""
     resolved_protocol = resolve_llm_channel_protocol(protocol, base_url=base_url)
     if resolved_protocol in {"ollama", "vertex_ai"}:
+        return True
+    if resolve_llm_channel_azure_auth_provider(resolved_protocol, base_url, models=models, env=env):
         return True
     parsed = _safe_urlparse(base_url)
     return parsed is not None and parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}
@@ -1304,7 +1328,7 @@ class Config:
     generation_backend_max_concurrency: int = DEFAULT_GENERATION_BACKEND_MAX_CONCURRENCY
     local_cli_backend_max_concurrency: int = DEFAULT_LOCAL_CLI_BACKEND_MAX_CONCURRENCY
     opencode_cli_model: str = ""
-    # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-3.6-flash)
+    # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-4-hydrogen)
     litellm_model: str = ""  # Primary model; must include provider prefix when set explicitly
     litellm_fallback_models: List[str] = field(default_factory=list)  # Cross-model fallback list
 
@@ -1343,7 +1367,7 @@ class Config:
 
     # Legacy single-key fields (kept for backward compatibility; gemini_api_keys[0] when set)
     gemini_api_key: Optional[str] = None
-    gemini_model: str = "gemini-3.6-flash"  # 主模型
+    gemini_model: str = "gemini-4-hydrogen"  # 主模型
     gemini_model_fallback: str = "gemini-3.5-flash-lite"  # 备选模型
     gemini_temperature: float = 0.7  # 温度参数（0.0-2.0，控制输出随机性，默认0.7）
 
@@ -1354,20 +1378,20 @@ class Config:
 
     # Anthropic Claude API（备选，当 Gemini 不可用时使用）
     anthropic_api_key: Optional[str] = None
-    anthropic_model: str = "claude-sonnet-4-6"  # Claude model name
+    anthropic_model: str = "claude-sonnet-5-5"  # Claude model name
     anthropic_temperature: float = 0.7  # Anthropic temperature (0.0-1.0, default 0.7)
     anthropic_max_tokens: int = 8192  # Max tokens for Anthropic responses
 
     # OpenAI 兼容 API（备选，当 Gemini/Anthropic 不可用时使用）
     openai_api_key: Optional[str] = None
     openai_base_url: Optional[str] = None  # 如: https://api.openai.com/v1
-    openai_model: str = "gpt-6.1-sol"  # OpenAI 兼容模型名称
+    openai_model: str = "gpt-6.2-sol"  # OpenAI 兼容模型名称
     openai_vision_model: Optional[str] = None  # Deprecated: use VISION_MODEL instead
     openai_temperature: float = 0.7  # OpenAI 温度参数（0.0-2.0，默认0.7）
 
     # === Vision 配置 ===
     # VISION_MODEL: litellm model string used for image understanding calls.
-    # Fallback chain: VISION_MODEL → OPENAI_VISION_MODEL → gemini/gemini-3.6-flash
+    # Fallback chain: VISION_MODEL → OPENAI_VISION_MODEL → gemini/gemini-4-hydrogen
     vision_model: str = ""
     # VISION_PROVIDER_PRIORITY: comma-separated provider order for Vision fallback.
     vision_provider_priority: str = "gemini,anthropic,openai"
@@ -1540,8 +1564,8 @@ class Config:
     pushplus_token: Optional[str] = None  # PushPlus Token
     pushplus_topic: Optional[str] = None  # PushPlus 群组编码（一对多推送）
 
-    # Server酱3 推送配置
-    serverchan3_sendkey: Optional[str] = None  # Server酱3 SendKey
+    # Server酱 推送配置（兼容 Max / Server酱³ / Turbo）
+    serverchan3_sendkey: Optional[str] = None  # Server酱 SendKey（支持 scx- / sctp / SCT 前缀）
 
     # 分析间隔时间（秒）- 用于避免API限流
     analysis_delay: float = 0.0  # 个股分析与大盘分析之间的延迟
@@ -1725,6 +1749,10 @@ class Config:
     wecom_aibot_bot_id: Optional[str] = None        # 智能机器人 Bot ID
     wecom_aibot_secret: Optional[str] = None        # 长连接专用 Secret
     wecom_aibot_reply_stream: bool = False          # 是否用 stream 流式回复（默认关）
+    # 企微智能机器人主动推送（Issue #755 Phase 2，默认关）：分析报告经通知
+    # 体系推送到指定会话；需长连接已启用且凭据齐备
+    wecom_aibot_push_enabled: bool = False          # 是否启用主动推送渠道（默认关）
+    wecom_aibot_push_chat_id: Optional[str] = None  # 推送目标会话 chatid（单聊=用户 userid，群聊=群 ID）
     
     # Telegram 机器人 - 已有 telegram_bot_token, telegram_chat_id
     telegram_webhook_secret: Optional[str] = None   # Webhook 密钥
@@ -1756,6 +1784,8 @@ class Config:
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
     _BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+    _BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+    _BOOTSTRAP_PROCESS_ENV_VALUES = {}
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
@@ -1948,7 +1978,7 @@ class Config:
         if using_anspire_llm_legacy:
             _openai_model_name = _anspire_llm_model_env or _openai_model_env or ANSPIRE_LLM_MODEL_DEFAULT
         else:
-            _openai_model_name = _openai_model_env or 'gpt-6.1-sol'
+            _openai_model_name = _openai_model_env or 'gpt-6.2-sol'
 
         # LITELLM_FALLBACK_MODELS: comma-separated list of fallback models
         _fallback_str = os.getenv('LITELLM_FALLBACK_MODELS', '')
@@ -2018,8 +2048,8 @@ class Config:
                 llm_models_source = "legacy_env"
 
             if not litellm_model:
-                _gemini_model_name = os.getenv('GEMINI_MODEL', 'gemini-3.6-flash').strip()
-                _anthropic_model_name = os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-4-6').strip()
+                _gemini_model_name = os.getenv('GEMINI_MODEL', 'gemini-4-hydrogen').strip()
+                _anthropic_model_name = os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-5-5').strip()
                 if gemini_api_keys:
                     litellm_model = f'gemini/{_gemini_model_name}'
                 elif anthropic_api_keys:
@@ -2283,14 +2313,14 @@ class Config:
             openai_api_keys=openai_api_keys,
             deepseek_api_keys=deepseek_api_keys,
             gemini_api_key=os.getenv('GEMINI_API_KEY'),
-            gemini_model=os.getenv('GEMINI_MODEL', 'gemini-3.6-flash'),
+            gemini_model=os.getenv('GEMINI_MODEL', 'gemini-4-hydrogen'),
             gemini_model_fallback=os.getenv('GEMINI_MODEL_FALLBACK', 'gemini-3.5-flash-lite'),
             gemini_temperature=parse_env_float(os.getenv('GEMINI_TEMPERATURE'), 0.7, field_name='GEMINI_TEMPERATURE'),
             gemini_request_delay=parse_env_float(os.getenv('GEMINI_REQUEST_DELAY'), 2.0, field_name='GEMINI_REQUEST_DELAY', minimum=0.0),
             gemini_max_retries=parse_env_int(os.getenv('GEMINI_MAX_RETRIES'), 5, field_name='GEMINI_MAX_RETRIES', minimum=0),
             gemini_retry_delay=parse_env_float(os.getenv('GEMINI_RETRY_DELAY'), 5.0, field_name='GEMINI_RETRY_DELAY', minimum=0.0),
             anthropic_api_key=os.getenv('ANTHROPIC_API_KEY'),
-            anthropic_model=os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-4-6'),
+            anthropic_model=os.getenv('ANTHROPIC_MODEL', 'claude-sonnet-5-5'),
             anthropic_temperature=parse_env_float(os.getenv('ANTHROPIC_TEMPERATURE'), 0.7, field_name='ANTHROPIC_TEMPERATURE'),
             anthropic_max_tokens=parse_env_int(os.getenv('ANTHROPIC_MAX_TOKENS'), 8192, field_name='ANTHROPIC_MAX_TOKENS', minimum=1),
             # AIHubmix is the preferred OpenAI-compatible provider (one key, all models, no VPN required).
@@ -2298,7 +2328,7 @@ class Config:
             # Overall provider fallback order: Gemini > Anthropic > OpenAI-compatible (incl. AIHubmix).
             # base_url is auto-set to aihubmix.com/v1 when AIHUBMIX_KEY is used and no explicit
             # OPENAI_BASE_URL override is provided.
-            # Model names match upstream (e.g. gemini-3.6-flash, gpt-6.1-sol, deepseek-flash).
+            # Model names match upstream (e.g. gemini-4-hydrogen, gpt-6.2-sol, deepseek-flash).
             openai_api_key=openai_api_keys[0] if openai_api_keys else None,
             openai_base_url=openai_base_url,
             openai_model=_openai_model_name,
@@ -2710,6 +2740,9 @@ class Config:
             wecom_aibot_bot_id=os.getenv('WECOM_AIBOT_BOT_ID'),
             wecom_aibot_secret=os.getenv('WECOM_AIBOT_SECRET'),
             wecom_aibot_reply_stream=os.getenv('WECOM_AIBOT_REPLY_STREAM', 'false').lower() == 'true',
+            # 企微智能机器人主动推送（Phase 2，默认关）
+            wecom_aibot_push_enabled=os.getenv('WECOM_AIBOT_PUSH_ENABLED', 'false').lower() == 'true',
+            wecom_aibot_push_chat_id=os.getenv('WECOM_AIBOT_PUSH_CHAT_ID'),
             # Telegram
             telegram_webhook_secret=os.getenv('TELEGRAM_WEBHOOK_SECRET'),
             # Discord 机器人扩展配置
@@ -3083,7 +3116,7 @@ class Config:
                     protocol or "unknown",
                 )
 
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url):
+            if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models):
                 api_keys = [""]
 
             if not api_keys:
@@ -3386,6 +3419,31 @@ class Config:
         return default
 
     @classmethod
+    def capture_bootstrap_process_env(cls) -> None:
+        """Snapshot process-level environment variables before dotenv mutates os.environ."""
+        if cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return
+        cls._BOOTSTRAP_PROCESS_ENV_VALUES = {
+            str(key).upper(): "" if value is None else str(value)
+            for key, value in os.environ.items()
+        }
+        cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = True
+
+    @classmethod
+    def get_bootstrap_process_env_value(cls, key: str) -> Optional[str]:
+        """Return the bootstrap process env value for key if captured before dotenv loaded."""
+        if not cls._BOOTSTRAP_PROCESS_ENV_CAPTURED:
+            return None
+        return cls._BOOTSTRAP_PROCESS_ENV_VALUES.get(str(key).upper())
+
+    @classmethod
+    def has_captured_bootstrap_runtime_env_override(cls, key: str) -> bool:
+        """Return whether key has an already-captured bootstrap override without mutating state."""
+        if not cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
+            return False
+        return str(key).upper() in cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES
+
+    @classmethod
     def _capture_bootstrap_runtime_env_overrides(cls) -> None:
         """Remember process-provided runtime env overrides before dotenv mutates os.environ.
 
@@ -3402,6 +3460,7 @@ class Config:
         do **not** flag the key, so that a later ``.env`` update by WebUI can
         take effect on config reload without requiring a container restart.
         """
+        cls.capture_bootstrap_process_env()
         if cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
             return
 
@@ -3607,12 +3666,15 @@ class Config:
         return resolve_llm_transport_mode(os.getenv("LLM_TRANSPORT_MODE"))
 
     @classmethod
-    def reset_instance(cls) -> None:
-        """重置单例（主要用于测试）"""
+    def reset_instance(cls, *, preserve_bootstrap_process_env: bool = False) -> None:
+        """重置单例（主要用于测试；运行期热重载可保留进程启动期环境变量快照）"""
         cls._instance = None
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
         cls._BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+        if not preserve_bootstrap_process_env:
+            cls._BOOTSTRAP_PROCESS_ENV_CAPTURED = False
+            cls._BOOTSTRAP_PROCESS_ENV_VALUES = {}
         from src.llm.transport import reset_transport_cache
 
         reset_transport_cache()
@@ -3931,7 +3993,7 @@ class Config:
                 severity="info",
                 message=(
                     "尚未明确指定主模型，系统将自动从可用 API Key 推断。"
-                    "建议尽早配置主模型（格式如 gemini/gemini-3.6-flash）"
+                    "建议尽早配置主模型（格式如 gemini/gemini-4-hydrogen）"
                 ),
                 field="LITELLM_MODEL",
             ))
@@ -4113,7 +4175,7 @@ class Config:
                 and _has_gotify_base_url(self.gotify_url)
             )
             or self.pushplus_token
-            or self.serverchan3_sendkey
+            or (self.serverchan3_sendkey or "").strip()
             or self.custom_webhook_urls
             or self.astrbot_url
             or (self.discord_bot_token and self.discord_main_channel_id)

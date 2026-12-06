@@ -8,6 +8,7 @@ import json
 import logging
 from dataclasses import dataclass
 
+from src.agent.provider_trace import resolved_model_provider_identity
 from src.config import (
     apply_litellm_api_surface,
     get_explicit_llm_channel_model_provider,
@@ -24,6 +25,12 @@ from src.llm.transport import (
     find_unresolved_env_var,
     normalize_model_list_entries,
 )
+from src.llm.usage import (
+    extract_usage_payload,
+    normalize_litellm_usage,
+    should_persist_usage_telemetry,
+)
+from src.services.screening.config import get_screening_env
 from src.services.screening.models import Pick
 from src.services.screening.normalize import (
     bounded_float as _bounded_float,
@@ -31,6 +38,7 @@ from src.services.screening.normalize import (
     safe_string_list as _safe_string_list,
     safe_text,
 )
+from src.storage import persist_llm_usage
 
 
 def _normalize_code(value: object) -> str:
@@ -173,11 +181,17 @@ def _resolve_candidate_credentials(
         elif cand_origin_raw is not None and cand_origin_raw == primary_origin:
             return primary_api_key, primary_base_url, primary_provider, primary_origin
 
-    cand_base_url = _resolve_llm_base_url(candidate_model, allow_generic_override=False)
+    active_env = get_screening_env()
+    cand_base_url = _resolve_llm_base_url(
+        candidate_model,
+        allow_generic_override=False,
+        env=active_env,
+    )
     cand_api_key = _resolve_llm_api_key(
         candidate_model,
         allow_generic_override=False,
         base_url=cand_base_url,
+        env=active_env,
     )
     cand_key_provider, cand_key_origin = _resolve_screening_model_target(
         candidate_model,
@@ -717,6 +731,7 @@ def _call_llm(
                     model=candidate_model,
                     call_kwargs=kwargs,
                 )
+                _persist_screening_llm_usage(response, model=candidate_model)
                 return _extract_completion_text(response)
             except Exception as exc:
                 last_error = exc
@@ -727,6 +742,31 @@ def _call_llm(
     if last_error is not None:
         raise last_error
     raise RuntimeError("No LLM model configured")
+
+
+def _persist_screening_llm_usage(
+    response: object,
+    *,
+    model: str,
+    model_list: list[dict[str, object]] | None = None,
+) -> None:
+    """Persist token usage reported by a screening ranker LLM response (fire-and-forget)."""
+    usage_payload = extract_usage_payload(response)
+    if not usage_payload:
+        return
+    raw_response_model = (
+        response.get("model") if isinstance(response, dict) else getattr(response, "model", None)
+    )
+    response_model = raw_response_model.strip() if isinstance(raw_response_model, str) else ""
+    usage_model, provider_name = resolved_model_provider_identity(model, model_list or [])
+    actual_model = response_model or usage_model or model
+    usage = normalize_litellm_usage(
+        usage_payload,
+        model=actual_model,
+        provider=provider_name or None,
+    )
+    if should_persist_usage_telemetry(usage):
+        persist_llm_usage(usage, actual_model, call_type="screening")
 
 
 def _extract_completion_text(response: object) -> str:
@@ -1140,6 +1180,7 @@ def _call_litellm_router(
         raw_model_list = data.get("model_list")
         if not isinstance(raw_model_list, list) or not raw_model_list:
             return None
+        active_env = get_screening_env()
         requested_aliases = {str(m).strip() for m in model_chain if str(m).strip()}
         for raw_entry in raw_model_list:
             if not isinstance(raw_entry, dict):
@@ -1156,12 +1197,15 @@ def _call_litellm_router(
             if requested_aliases and entry_alias not in requested_aliases:
                 continue
             for endpoint_key in ("base_url", "api_base"):
-                missing_var = find_unresolved_env_var(raw_params.get(endpoint_key))
+                missing_var = find_unresolved_env_var(
+                    raw_params.get(endpoint_key),
+                    env=active_env,
+                )
                 if missing_var is not None:
                     raise ValueError(
                         f"Screening YAML deployment {endpoint_key} environment variable '{missing_var}' is not set"
                     )
-        model_list = normalize_model_list_entries(raw_model_list)
+        model_list = normalize_model_list_entries(raw_model_list, env=active_env)
         if not model_list:
             return None
         router_factory = getattr(litellm, "Router", None) if litellm is not None else None
@@ -1194,6 +1238,7 @@ def _call_litellm_router(
                     call_kwargs=kwargs,
                     model_list=model_list,
                 )
+                _persist_screening_llm_usage(response, model=model, model_list=model_list)
                 return _extract_completion_text(response)
             except Exception:
                 raise

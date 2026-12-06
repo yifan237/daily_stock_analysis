@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+import pytest
 import yaml
 
 
@@ -118,11 +122,11 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "!LICENSE",
     ]
     assert frontend_filters["frontend_code"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
     ]
     assert frontend_filters["frontend_runtime"] == [
-        "apps/dsa-web/**",
+        "{apps/dsa-web/**,scripts/web_auth_smoke.sh}",
         "!**/*.md",
         "!apps/dsa-web/src/**/__tests__/**",
         "!apps/dsa-web/**/*.test.ts",
@@ -160,6 +164,10 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert "pull_request" in ci["on"]
     assert "merge_group" in ci["on"]
     assert ci["permissions"]["contents"] == "read"
+    assert ci["concurrency"] == {
+        "group": "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
     assert backend_tests_job["needs"] == ["changes"]
     assert backend_tests_job["if"] == "needs.changes.outputs.backend == 'true'"
     assert backend_tests_job["strategy"]["fail-fast"] == "false"
@@ -202,6 +210,9 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert build_step["if"] == expected_runtime_if
     smoke_step = next(s for s in web_gate_job["steps"] if s.get("run") == "npm run test:smoke")
     assert smoke_step["if"] == expected_runtime_if
+    auth_step = next(s for s in web_gate_job["steps"] if s.get("run") == "bash scripts/web_auth_smoke.sh")
+    assert auth_step["if"] == expected_runtime_if
+    assert auth_step["working-directory"] == "."
     fixture_step = next(
         s
         for s in web_gate_job["steps"]
@@ -255,6 +266,25 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert '--first-shard-overhead "${PYTEST_FIRST_SHARD_OVERHEAD:-0}"' in ci_gate
     assert '.github/ci-test-durations.json' in ci_gate
     assert '--durations=30' in ci_gate
+
+
+def test_ci_gate_reports_each_failed_job_and_still_accepts_skipped_optional_jobs() -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is required to exercise the CI gate")
+
+    step = _workflow(".github/workflows/ci.yml")["jobs"]["ci-gate"]["steps"][0]
+    env = os.environ | dict.fromkeys(step["env"], "success")
+    env["DESKTOP_MAC_RESULT"] = "skipped"
+    success = subprocess.run([bash, "-e", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert success.returncode == 0, success.stdout + success.stderr
+
+    env.update(BACKEND_GATE_RESULT="failure", WEB_GATE_RESULT="cancelled")
+    failure = subprocess.run([bash, "-e", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert failure.returncode == 1
+    assert "backend-gate=failure" in failure.stdout
+    assert "web-gate=cancelled" in failure.stdout
+    assert "desktop-futu-package-macos=skipped" not in failure.stdout
 
 
 def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
@@ -387,9 +417,13 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
 def test_browser_fixture_and_default_smoke_entrypoints_stay_separate() -> None:
     smoke = _read("apps/dsa-web/playwright.config.ts")
     fixture = _read("apps/dsa-web/playwright.fixture.config.ts")
+    auth_smoke = _read("scripts/web_auth_smoke.sh")
     assert "testIgnore: '**/fixtures/**'" in smoke
+    assert "outputDir: './test-results/smoke'" in smoke
     assert "testDir: './e2e/fixtures'" in fixture
+    assert "outputDir: './test-results/fixtures'" in fixture
     assert "webServer:" in fixture
+    assert "--output=test-results/auth-smoke" in auth_smoke
     steps = _workflow(".github/workflows/ci.yml")["jobs"]["web-gate"]["steps"]
     default = next(step for step in steps if step.get("run") == "npm run test:smoke")
     assert default["env"]["DSA_WEB_SMOKE_PASSWORD"] == ""
